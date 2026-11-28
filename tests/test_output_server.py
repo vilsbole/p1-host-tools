@@ -87,6 +87,19 @@ def test_data_from_every_client_reaches_the_callback(server):
     assert sorted(b''.join(received)) == sorted(b'onetwothree')  # chunks from two clients may interleave
 
 
+def test_an_error_in_the_callback_does_not_end_the_relay(server):
+    def fail(data):
+        raise OSError('the receiver went away')
+
+    server.register_incoming_data_callback(fail)
+    writer = server.connect()
+    writer.sendall(b'cmd')
+    time.sleep(0.3)
+    reader = server.connect()  # still accepted, so the TCP thread is alive
+    server.send(b'y')
+    assert _recv_exactly(reader, 1) == b'y'
+
+
 def test_a_client_that_closes_is_dropped(server):
     leaving = server.connect()
     staying = server.connect()
@@ -107,7 +120,9 @@ def test_a_client_that_stops_reading_is_dropped_and_send_returns(server):
         reader.settimeout(5)
         got = 0
         while got < len(chunk):
-            got += len(reader.recv(len(chunk) - got))
+            data = reader.recv(len(chunk) - got)
+            assert data, 'the server dropped the client that reads'
+            got += len(data)
     assert list(server.tcp_clients) == [reader.getsockname()]  # the server keys clients by their address
     server.stop()
     assert _join_within(server, 2.0)

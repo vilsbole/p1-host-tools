@@ -3,6 +3,7 @@ import os
 import selectors
 import socket
 import threading
+import time
 import traceback
 from threading import Event, Thread
 
@@ -188,10 +189,16 @@ class OutputServer(object):
             while self.is_open:
                 self._close_retired(selector)
                 for key, _ in selector.select(timeout=0.5):
-                    if key.fileobj is self.tcp_socket:
-                        self._accept(selector)
-                    else:
-                        self._receive(selector, key.fileobj, key.data)
+                    try:
+                        if key.fileobj is self.tcp_socket:
+                            self._accept(selector)
+                        else:
+                            self._receive(selector, key.fileobj, key.data)
+                    except Exception:
+                        # Such as EMFILE on accept() or a failed write in the data callback: one client's error must
+                        # not end the relay for every reader while the process keeps running.
+                        self.logger.error('Unexpected error from TCP socket:\r%s' % traceback.format_exc())
+                        time.sleep(0.1)
         except Exception:
             self.logger.error('Unexpected error from TCP socket:\r%s' % traceback.format_exc())
         finally:
