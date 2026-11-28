@@ -1,6 +1,6 @@
 import asyncio
-import errno
 import os
+import selectors
 import socket
 import threading
 import traceback
@@ -104,6 +104,7 @@ class OutputServer(object):
         self.tcp_thread = None
         self.tcp_lock = threading.Lock()
         self.tcp_clients = {}
+        self.tcp_retired = []  # clients send() gave up on, for the TCP thread to close
         self.incoming_data_callback = None
 
         self.ws_address = websocket_address
@@ -115,6 +116,10 @@ class OutputServer(object):
             self.logger.debug('Listening for incoming TCP connections on tcp://%s:%d.' %
                               (self.tcp_address[0], self.tcp_address[1]))
             self.tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if os.name != 'nt':
+                # A restart must not wait out the TIME_WAIT of the previous process's client connections. On Windows
+                # the option would let another process bind the port while this one listens.
+                self.tcp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.tcp_socket.settimeout(0.5)
             self.tcp_socket.bind(self.tcp_address)
             self.tcp_socket.listen()
@@ -136,11 +141,8 @@ class OutputServer(object):
             self.tcp_thread.start()
 
     def stop(self):
-        if self.is_open:
-            self.is_open = False
-            if self.tcp_socket is not None:
-                self.logger.debug('Closing TCP socket.')
-                self.tcp_socket.close()
+        # The TCP thread owns its sockets and closes them within one select() timeout.
+        self.is_open = False
 
         if self.ws_server is not None:
             self.logger.debug('Closing websocket server.')
@@ -176,41 +178,72 @@ class OutputServer(object):
                         closed.append(addr)
                         continue
 
-                if len(closed) > 0:
-                    self.tcp_clients = {
-                        a: c for a, c in self.tcp_clients.items() if a not in closed}
+                for addr in closed:
+                    self.tcp_retired.append(self.tcp_clients.pop(addr))
 
     def _run_tcp(self):
-        while True:
-            try:
-                client, addr = self.tcp_socket.accept()
-                self.logger.debug(
-                    'New output connection from tcp://%s:%d.' % (addr[0], addr[1]))
-                with self.tcp_lock:
-                    self.tcp_clients[addr] = client
-            except socket.timeout:
-                if self.is_open:
-                    continue
-                else:
-                    self.logger.debug('TCP listening socket closed.')
-                    break
-            except Exception as e:
-                if isinstance(e, OSError) and (e.errno == errno.EBADF or
-                                               (os.name == 'nt' and e.errno == errno.WSAENOTSOCK)):
-                    self.logger.debug('TCP listening socket closed.')
-                else:
-                    self.logger.error(
-                        'Unexpected error from TCP socket:\r%s' % traceback.format_exc())
-                break
+        selector = selectors.DefaultSelector()
+        selector.register(self.tcp_socket, selectors.EVENT_READ)
+        try:
+            while self.is_open:
+                self._close_retired(selector)
+                for key, _ in selector.select(timeout=0.5):
+                    if key.fileobj is self.tcp_socket:
+                        self._accept(selector)
+                    else:
+                        self._receive(selector, key.fileobj, key.data)
+        except Exception:
+            self.logger.error('Unexpected error from TCP socket:\r%s' % traceback.format_exc())
+        finally:
+            with self.tcp_lock:
+                clients = list(self.tcp_clients.values()) + self.tcp_retired
+                self.tcp_clients = {}
+                self.tcp_retired = []
+            for client in clients:
+                client.close()
+            self.tcp_socket.close()
+            selector.close()
+            self.logger.debug('TCP thread finished.')
 
-            try:
-                data = client.recv(1024)
-                if data and self.incoming_data_callback is not None:
-                    self.incoming_data_callback(data)
-            except (BrokenPipeError, ConnectionResetError):
-                self.logger.info('Output client tcp://%s:%d disconnected.' % (addr[0], addr[1]))
-                continue
-        self.logger.debug('TCP thread finished.')
+    def _accept(self, selector):
+        try:
+            client, addr = self.tcp_socket.accept()
+        except (socket.timeout, BlockingIOError, ConnectionAbortedError):
+            return
+        self.logger.debug('New output connection from tcp://%s:%d.' % (addr[0], addr[1]))
+        # Bounds sendall() in send(): a client that stops reading is dropped instead of blocking the caller.
+        client.settimeout(1.0)
+        selector.register(client, selectors.EVENT_READ, addr)
+        with self.tcp_lock:
+            self.tcp_clients[addr] = client
+
+    def _receive(self, selector, client, addr):
+        try:
+            data = client.recv(1024)
+        except (socket.timeout, BlockingIOError):
+            return
+        except OSError:
+            data = b''
+        if data:
+            if self.incoming_data_callback is not None:
+                self.incoming_data_callback(data)
+            return
+        self.logger.info('Output client tcp://%s:%d disconnected.' % (addr[0], addr[1]))
+        with self.tcp_lock:
+            if self.tcp_clients.get(addr) is client:
+                del self.tcp_clients[addr]
+            elif client in self.tcp_retired:
+                self.tcp_retired.remove(client)
+        selector.unregister(client)
+        client.close()
+
+    def _close_retired(self, selector):
+        with self.tcp_lock:
+            retired = self.tcp_retired
+            self.tcp_retired = []
+        for client in retired:
+            selector.unregister(client)
+            client.close()
 
     def register_incoming_data_callback(self, callback):
         if self.tcp_thread is not None:
